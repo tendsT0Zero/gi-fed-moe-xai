@@ -1,4 +1,4 @@
 num_experts: 4
 top_k: 2
 expert_hidden_dim: 512
-aux_loss_weight: 0.01
+aux_loss_weight: 0.01     # load-balancing loss coefficient

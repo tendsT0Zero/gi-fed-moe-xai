@@ -1,7 +1,7 @@
 num_clients: [5, 10, 20]
-dirichlet_alpha: [0.1, 0.5, 1.0, 10.0]
-rounds_phase_b: 40
-rounds_phase_c: 15
+dirichlet_alpha: [0.1, 0.5, 1.0, 10.0]   # 0.1 = extreme non-IID, 10.0 ~ IID
+rounds_phase_b: 40                        # cheap, cached-feature rounds
+rounds_phase_c: 15                        # expensive, full-fine-tune rounds
 local_epochs: 2
 client_fraction_per_round: 1.0
 aggregation: [fedavg, fedprox, fedbn, fedper, xai_weighted]

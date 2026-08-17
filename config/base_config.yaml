@@ -9,3 +9,5 @@ lr: 0.001
 loss: cross_entropy
 batch_size: 32
 label_smoothing: 0.05
+# Update this path in Kaggle with the actual path to the dataset
+dataset_path: "REPLACE_WITH_YOUR_PATH"
