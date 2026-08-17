@@ -1,8 +1,8 @@
 torch>=2.2
 torchvision
-timm==0.9.16
-pytorch-grad-cam==1.5.0
-captum==0.7.0
+timm>=0.9.16
+pytorch-grad-cam>=1.5.0
+captum>=0.7.0
 scikit-learn
 scipy
 scikit-posthocs

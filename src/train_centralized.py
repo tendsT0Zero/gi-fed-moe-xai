@@ -1,91 +1,128 @@
+"""Centralized training on cached features (Notebook 03 sanity check).
+
+Trains both MoE-gate and scalar-gate variants and reports metrics
+vs the base paper numbers.
+"""
+import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import yaml
 import numpy as np
 import pandas as pd
 import os
-from torch.utils.data import DataLoader, random_split
-from models.hybrid_model import HybridModel
-from data.prepare_kvasir import KvasirDataset
-from evaluate import evaluate
 
-def train_centralized(config_path="config/base_config.yaml"):
+from src.models.hybrid_model import LightweightPhaseBModel
+from src.evaluate import evaluate
+
+
+def train_centralized_cached(
+    f_vit, f_max, labels,
+    train_idxs, val_idxs, test_idxs,
+    gate_type='moe', epochs=30, lr=0.001,
+    batch_size=32, fusion_dim=1024,
+    num_experts=4, top_k=2, expert_hidden=512,
+    num_classes=8, dropout=0.3,
+    label_smoothing=0.05, aux_loss_weight=0.01,
+    device='cuda', verbose=True,
+):
+    """Trains a LightweightPhaseBModel on cached features in centralized mode.
+
+    Returns:
+        dict with test_metrics, history DataFrame, training time, gate outputs.
     """
-    Centralized training for Phase C (Sanity check vs base paper).
-    Uses a 70:10:20 split.
-    """
-    with open(config_path, 'r') as f:
-        cfg = yaml.safe_load(f)
-        
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
-    dataset_path = cfg.get("dataset_path", "data/kvasir-dataset")
-    full_dataset = KvasirDataset(dataset_path)
-    
-    # 70/10/20 split
-    total_len = len(full_dataset)
-    train_len = int(0.7 * total_len)
-    val_len = int(0.1 * total_len)
-    test_len = total_len - train_len - val_len
-    
-    generator = torch.Generator().manual_seed(42)
-    train_ds, val_ds, test_ds = random_split(full_dataset, [train_len, val_len, test_len], generator=generator)
-    
-    train_loader = DataLoader(train_ds, batch_size=cfg['batch_size'], shuffle=True, num_workers=2)
-    val_loader = DataLoader(val_ds, batch_size=cfg['batch_size'], shuffle=False, num_workers=2)
-    test_loader = DataLoader(test_ds, batch_size=cfg['batch_size'], shuffle=False, num_workers=2)
-    
-    model = HybridModel(num_classes=8, use_moe=True).to(device)
-    
-    # Phase C: unfreeze last part of backbone
-    model.vit.unfreeze_last_n_blocks(n=2)
-    model.maxvit.unfreeze_last_n_stages(n=1)
-    
-    optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=cfg['lr'])
-    criterion = nn.CrossEntropyLoss(label_smoothing=cfg['label_smoothing'])
-    
-    epochs = 10 # Base paper might use more, but for Kaggle limits keep it reasonable
-    
+    vit_dim = f_vit.shape[1]
+    maxvit_dim = f_max.shape[1]
+
+    model = LightweightPhaseBModel(
+        num_classes=num_classes, gate_type=gate_type,
+        fusion_dim=fusion_dim, dropout=dropout,
+        num_experts=num_experts, top_k=top_k, expert_hidden=expert_hidden,
+        vit_dim=vit_dim, maxvit_dim=maxvit_dim,
+    ).to(device)
+
+    optimizer = optim.Adam(model.parameters(), lr=lr)
+    criterion = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+
+    train_ds = torch.utils.data.TensorDataset(
+        f_vit[train_idxs], f_max[train_idxs], labels[train_idxs])
+    val_ds = torch.utils.data.TensorDataset(
+        f_vit[val_idxs], f_max[val_idxs], labels[val_idxs])
+    test_ds = torch.utils.data.TensorDataset(
+        f_vit[test_idxs], f_max[test_idxs], labels[test_idxs])
+
+    train_loader = torch.utils.data.DataLoader(
+        train_ds, batch_size=batch_size, shuffle=True)
+    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=batch_size)
+    test_loader = torch.utils.data.DataLoader(test_ds, batch_size=batch_size)
+
+    history = {'epoch': [], 'train_loss': [], 'val_accuracy': [], 'val_f1': []}
+    best_val_acc = 0.0
+    best_state = None
+    t0 = time.time()
+
     for epoch in range(epochs):
+        # ---- train ----
         model.train()
-        train_loss = 0.0
-        for x, y, _ in train_loader:
-            x, y = x.to(device), y.to(device)
+        total_loss, n_batch = 0.0, 0
+        for bv, bm, by in train_loader:
+            bv, bm, by = bv.to(device), bm.to(device), by.to(device)
             optimizer.zero_grad()
-            logits, _, aux_loss = model(x)
-            loss = criterion(logits, y) + 0.01 * aux_loss
+            logits, _, aux = model(bv, bm)
+            loss = criterion(logits, by) + aux_loss_weight * aux
             loss.backward()
             optimizer.step()
-            train_loss += loss.item()
-            
-        print(f"Epoch {epoch+1}/{epochs} - Loss: {train_loss/len(train_loader):.4f}")
-        
-    # Evaluate on Test Set
-    model.eval()
-    all_preds, all_probs, all_true = [], [], []
-    with torch.no_grad():
-        for x, y, _ in test_loader:
-            x, y = x.to(device), y.numpy()
-            logits, _, _ = model(x)
-            probs = torch.softmax(logits, dim=1).cpu().numpy()
-            preds = logits.argmax(dim=1).cpu().numpy()
-            
-            all_true.extend(y)
-            all_preds.extend(preds)
-            all_probs.extend(probs)
-            
-    metrics = evaluate(np.array(all_true), np.array(all_preds), np.array(all_probs))
-    
-    os.makedirs("results/logs", exist_ok=True)
-    pd.DataFrame([metrics]).to_csv("results/logs/centralized_sanity_check_results.csv", index=False)
-    
-    print("\n--- Centralized Sanity Check Results ---")
-    print(f"Accuracy: {metrics['accuracy']:.4f}")
-    print(f"Macro F1: {metrics['f1']:.4f}")
-    print(f"AUC:      {metrics['auc']:.4f}")
-    
-    return model
+            total_loss += loss.item()
+            n_batch += 1
 
-if __name__ == "__main__":
-    pass
+        # ---- validate ----
+        model.eval()
+        vp, vr, vt = [], [], []
+        with torch.no_grad():
+            for bv, bm, by in val_loader:
+                bv, bm = bv.to(device), bm.to(device)
+                logits, _, _ = model(bv, bm)
+                vp.extend(logits.argmax(1).cpu().numpy())
+                vr.extend(torch.softmax(logits, 1).cpu().numpy())
+                vt.extend(by.numpy())
+
+        vm = evaluate(np.array(vt), np.array(vp), np.array(vr))
+        avg_loss = total_loss / max(n_batch, 1)
+        history['epoch'].append(epoch)
+        history['train_loss'].append(avg_loss)
+        history['val_accuracy'].append(vm['accuracy'])
+        history['val_f1'].append(vm['f1'])
+
+        if vm['accuracy'] > best_val_acc:
+            best_val_acc = vm['accuracy']
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+        if verbose:
+            print(f"Epoch {epoch + 1}/{epochs} | Loss {avg_loss:.4f} | "
+                  f"Val Acc {vm['accuracy']:.4f} | Val F1 {vm['f1']:.4f}")
+
+    train_time = time.time() - t0
+
+    # ---- test with best model ----
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.eval()
+    tp, tr_, tt, gate_out = [], [], [], []
+    with torch.no_grad():
+        for bv, bm, by in test_loader:
+            bv, bm = bv.to(device), bm.to(device)
+            logits, gi, _ = model(bv, bm)
+            tp.extend(logits.argmax(1).cpu().numpy())
+            tr_.extend(torch.softmax(logits, 1).cpu().numpy())
+            tt.extend(by.numpy())
+            gate_out.append(gi.detach().cpu())
+
+    test_metrics = evaluate(np.array(tt), np.array(tp), np.array(tr_))
+
+    return dict(
+        test_metrics=test_metrics,
+        history=pd.DataFrame(history),
+        train_time_seconds=train_time,
+        best_val_accuracy=best_val_acc,
+        gate_type=gate_type,
+        gate_outputs=torch.cat(gate_out, 0) if gate_out else None,
+    )
