@@ -1,0 +1,11 @@
+image_size: 224
+patch_size: 32
+vit_backbone: vit_large_patch32_224.orig_in21k
+maxvit_backbone: maxvit_large_tf_224.in21k
+fusion_dim: 1024
+dropout: 0.3
+optimizer: adam
+lr: 0.001
+loss: cross_entropy
+batch_size: 32
+label_smoothing: 0.05
